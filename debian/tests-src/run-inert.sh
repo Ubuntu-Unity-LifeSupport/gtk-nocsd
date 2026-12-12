@@ -5,9 +5,10 @@
 #
 # The environment is checked from outside: this script exports GTK_CSD
 # (unset) and LD_PRELOAD, and the plugin prints both as the preloaded
-# constructors left them. In compiz they must be as exported. Two runs show
-# the comparison can fail: under another name GTK-NoCSD sets GTK_CSD=0, and
-# with test-env-toucher preloaded as well both variables change.
+# constructors left them (ENV) and after its GTK calls (ENV-END). In compiz
+# they must be as exported both times. Two runs show the comparison can
+# fail: under another name GTK-NoCSD sets GTK_CSD=0, and with
+# test-env-toucher preloaded as well both variables are the toucher's.
 # usage: run-inert.sh <library> <loader binary> <plugin.so> <toucher.so>
 
 set -u
@@ -30,13 +31,14 @@ export GDK_BACKEND=x11 GTK_A11Y=none NO_AT_BRIDGE=1 \
 cp "$loader" "$runtime/compiz"
 cp "$loader" "$runtime/not-compiz"
 
-# env_same OUT VARIABLE EXPECTED: does the ENV line in OUT show VARIABLE as
-# EXPECTED ("unset" for an unset variable)?
+# env_same OUT TAG VARIABLE EXPECTED: does the TAG line in OUT show
+# VARIABLE as EXPECTED ("unset" for an unset variable)? A missing line is
+# a no.
 env_same() {
-	if [ "$3" = unset ]; then
-		grep -qx "ENV $2 unset" "$1"
+	if [ "$4" = unset ]; then
+		grep -qxF "$2 $3 unset" "$1"
 	else
-		grep -qxF "ENV $2=$3" "$1"
+		grep -qxF "$2 $3=$4" "$1"
 	fi
 }
 
@@ -65,12 +67,14 @@ out=$runtime/compiz.out
 if ! grep -q "GTK-NoCSD: inactive in compiz" "$runtime/compiz.err"; then
 	echo "  FAIL: no \"inactive in compiz\" line on stderr"; rc=1
 fi
-if ! env_same "$out" GTK_CSD unset; then
-	echo "  FAIL: GTK_CSD changed in compiz"; rc=1
-fi
-if ! env_same "$out" LD_PRELOAD "$library"; then
-	echo "  FAIL: LD_PRELOAD changed in compiz"; rc=1
-fi
+for tag in ENV ENV-END; do
+	if ! env_same "$out" $tag GTK_CSD unset; then
+		echo "  FAIL: $tag: GTK_CSD changed in compiz"; rc=1
+	fi
+	if ! env_same "$out" $tag LD_PRELOAD "$library"; then
+		echo "  FAIL: $tag: LD_PRELOAD changed in compiz"; rc=1
+	fi
+done
 result compiz
 
 run not-compiz not-compiz "$library"
@@ -78,8 +82,8 @@ out=$runtime/not-compiz.out
 if grep -q "GTK-NoCSD: inactive in compiz" "$runtime/not-compiz.err"; then
 	echo "  FAIL: the control printed \"inactive in compiz\""; rc=1
 fi
-if env_same "$out" GTK_CSD unset; then
-	echo "  FAIL: the comparison did not see GTK-NoCSD set GTK_CSD"; rc=1
+if env_same "$out" ENV GTK_CSD unset || ! env_same "$out" ENV GTK_CSD 0; then
+	echo "  FAIL: the comparison did not see GTK-NoCSD set GTK_CSD=0"; rc=1
 fi
 result not-compiz
 
@@ -88,10 +92,14 @@ result not-compiz
 run touched compiz "$library $toucher"
 out=$runtime/touched.out
 rc=0
-if env_same "$out" GTK_CSD unset; then
+if ! grep -q "GTK-NoCSD: inactive in compiz" "$runtime/touched.err"; then
+	echo "  FAIL: GTK-NoCSD was not loaded in the toucher run"; rc=1
+fi
+if env_same "$out" ENV GTK_CSD unset || ! env_same "$out" ENV GTK_CSD touched; then
 	echo "  FAIL: the comparison did not see GTK_CSD change"; rc=1
 fi
-if env_same "$out" LD_PRELOAD "$library $toucher"; then
+if env_same "$out" ENV LD_PRELOAD "$library $toucher" ||
+   ! env_same "$out" ENV LD_PRELOAD touched; then
 	echo "  FAIL: the comparison did not see LD_PRELOAD change"; rc=1
 fi
 result touched

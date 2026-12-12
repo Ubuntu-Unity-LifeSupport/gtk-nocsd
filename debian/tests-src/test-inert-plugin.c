@@ -8,7 +8,8 @@
  *   g_module_symbol hands out the library's gtk_window_present.
  *
  * It also prints GTK_CSD and LD_PRELOAD as the preloaded constructors left
- * them ("ENV" lines); run-inert.sh compares them with what it exported.
+ * them ("ENV" lines) and again after the GTK calls ("ENV-END" lines);
+ * run-inert.sh compares them with what it exported.
  *
  * Returns 0 when the expectation for the name holds.
  */
@@ -52,6 +53,20 @@ static void spin(int ms)
 	}
 }
 
+static void print_environment(const char *tag)
+{
+	const char *names[] = { "GTK_CSD", "LD_PRELOAD" };
+
+	for (size_t i = 0; i < G_N_ELEMENTS(names); i++) {
+		const char *value = getenv(names[i]);
+		if (value != NULL)
+			printf("%s %s=%s\n", tag, names[i], value);
+		else
+			printf("%s %s unset\n", tag, names[i]);
+	}
+	fflush(stdout);
+}
+
 static int from_nocsd(gpointer address)
 {
 	Dl_info info;
@@ -62,17 +77,9 @@ static int from_nocsd(gpointer address)
 int test_inert_run(void)
 {
 	int inert = is_compiz();
-	const char *names[] = { "GTK_CSD", "LD_PRELOAD" };
 
 	printf("== %s run\n", inert ? "inert (compiz)" : "control");
-	for (size_t i = 0; i < G_N_ELEMENTS(names); i++) {
-		const char *value = getenv(names[i]);
-		if (value != NULL)
-			printf("ENV %s=%s\n", names[i], value);
-		else
-			printf("ENV %s unset\n", names[i]);
-	}
-	fflush(stdout);
+	print_environment("ENV");
 
 	gtk_init(NULL, NULL);
 	GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
@@ -112,6 +119,8 @@ int test_inert_run(void)
 		check(from_nocsd(present),
 		      "g_module_symbol gave the library's gtk_window_present");
 	}
+
+	print_environment("ENV-END");
 
 	gtk_widget_destroy(about);
 	gtk_widget_destroy(window);

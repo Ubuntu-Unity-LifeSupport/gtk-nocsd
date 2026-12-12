@@ -1,3 +1,17 @@
+gtk-nocsd (4.8-1+unity7) resolute; urgency=medium
+
+  * d/p/0003: do nothing in compiz. The library stays preloaded there,
+    because the applications compiz starts from the launcher and dash
+    inherit its environment, but every hook passes straight on: no crash
+    handler re-executes a crashed compiz next to systemd's restart, no
+    window is changed and LD_PRELOAD and GTK_CSD are passed on untouched
+    (UNITY-20261202-001).
+  * Build-time test of the above: GTK loaded from a plugin without
+    RTLD_GLOBAL, as compiz loads it, in a process named compiz and in a
+    control (debian/tests-src).
+
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Sat, 12 Dec 2026 21:17:31 +0000
+
 gtk-nocsd (4.8-1+unity6) resolute; urgency=medium
 
   * d/p/0002: adw_dialog_force_close on a dialog that gtk-nocsd presented in

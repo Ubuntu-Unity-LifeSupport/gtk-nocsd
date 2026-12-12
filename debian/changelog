@@ -8,9 +8,11 @@ gtk-nocsd (4.8-1+unity7) resolute; urgency=medium
     (UNITY-20261202-001).
   * Build-time test of the above: GTK loaded from a plugin without
     RTLD_GLOBAL, as compiz loads it, in a process named compiz and in a
-    control (debian/tests-src).
+    control (debian/tests-src). GTK_CSD and LD_PRELOAD are compared from
+    outside the process with what the test exported, and two control runs
+    show the comparison catches a library that changes them.
 
- -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Sat, 12 Dec 2026 21:17:31 +0000
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Sat, 12 Dec 2026 21:45:44 +0000
 
 gtk-nocsd (4.8-1+unity6) resolute; urgency=medium
 

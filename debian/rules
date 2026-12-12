@@ -44,10 +44,13 @@ ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -shared -fPIC \
 	  -o debian/test-build/test-inert-plugin.so debian/tests-src/test-inert-plugin.c \
 	  $$(pkg-config --cflags --libs gtk+-3.0 gmodule-2.0) -ldl
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -shared -fPIC \
+	  -o debian/test-build/test-env-toucher.so debian/tests-src/test-env-toucher.c
 	xvfb-run -a -s "-screen 0 1280x1024x24" \
 	  sh debian/tests-src/run-inert.sh $(CURDIR)/libgtk-nocsd.so.0 \
 	  $(CURDIR)/debian/test-build/test-inert-loader \
-	  $(CURDIR)/debian/test-build/test-inert-plugin.so
+	  $(CURDIR)/debian/test-build/test-inert-plugin.so \
+	  $(CURDIR)/debian/test-build/test-env-toucher.so
 endif
 
 get-orig-source:

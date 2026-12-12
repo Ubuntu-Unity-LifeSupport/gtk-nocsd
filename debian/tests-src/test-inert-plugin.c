@@ -2,11 +2,13 @@
  * test-inert-plugin - a GTK3 "plugin" for test-inert-loader. It calls the
  * functions GTK-NoCSD hooks and checks whether the library acted:
  *
- *   loaded as "compiz" (inert): no crash handler for SIGSEGV, GTK_CSD and
- *   LD_PRELOAD as they were, the titlebar left as set, and g_module_symbol
- *   hands out GTK's own gtk_window_present;
+ *   loaded as "compiz" (inert): no crash handler for SIGSEGV, the titlebar
+ *   left as set, and g_module_symbol hands out GTK's own gtk_window_present;
  *   under another name (control): the library is active, GTK_CSD=0 and
  *   g_module_symbol hands out the library's gtk_window_present.
+ *
+ * It also prints GTK_CSD and LD_PRELOAD as the preloaded constructors left
+ * them ("ENV" lines); run-inert.sh compares them with what it exported.
  *
  * Returns 0 when the expectation for the name holds.
  */
@@ -60,10 +62,17 @@ static int from_nocsd(gpointer address)
 int test_inert_run(void)
 {
 	int inert = is_compiz();
-	const char *csd_before = getenv("GTK_CSD");
-	char *preload_before = g_strdup(getenv("LD_PRELOAD"));
+	const char *names[] = { "GTK_CSD", "LD_PRELOAD" };
 
 	printf("== %s run\n", inert ? "inert (compiz)" : "control");
+	for (size_t i = 0; i < G_N_ELEMENTS(names); i++) {
+		const char *value = getenv(names[i]);
+		if (value != NULL)
+			printf("ENV %s=%s\n", names[i], value);
+		else
+			printf("ENV %s unset\n", names[i]);
+	}
+	fflush(stdout);
 
 	gtk_init(NULL, NULL);
 	GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
@@ -87,17 +96,13 @@ int test_inert_run(void)
 	struct sigaction segv;
 	sigaction(SIGSEGV, NULL, &segv);
 	const char *csd_after = getenv("GTK_CSD");
-	const char *preload_after = getenv("LD_PRELOAD");
 
 	check(builder != NULL && about != NULL && label != NULL,
 	      "the hooked functions returned their objects");
 	check(present != NULL, "g_module_symbol found gtk_window_present");
-	check(g_strcmp0(preload_before, preload_after) == 0,
-	      "LD_PRELOAD unchanged");
 
 	if (inert) {
 		check(segv.sa_handler == SIG_DFL, "no SIGSEGV handler installed");
-		check(g_strcmp0(csd_before, csd_after) == 0, "GTK_CSD not touched");
 		check(gtk_window_get_titlebar(GTK_WINDOW(window)) == header,
 		      "the titlebar is left as set");
 		check(!from_nocsd(present),
@@ -113,7 +118,6 @@ int test_inert_run(void)
 	g_object_unref(builder);
 	g_object_ref_sink(label);
 	g_object_unref(label);
-	g_free(preload_before);
 
 	printf("== %s\n", failures == 0 ? "PASS" : "FAIL");
 	return failures == 0 ? 0 : 1;

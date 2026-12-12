@@ -1,14 +1,21 @@
 #!/bin/sh
-# Run the inert-in-compiz case and its control with the freshly built library
+# Run the inert-in-compiz case and its controls with the freshly built library
 # preloaded. The loader is copied (not linked: /proc/self/exe follows links)
 # to a file named compiz and to one named not-compiz. Called under xvfb-run.
-# usage: run-inert.sh <library> <loader binary> <plugin.so>
+#
+# The environment is checked from outside: this script exports GTK_CSD
+# (unset) and LD_PRELOAD, and the plugin prints both as the preloaded
+# constructors left them. In compiz they must be as exported. Two runs show
+# the comparison can fail: under another name GTK-NoCSD sets GTK_CSD=0, and
+# with test-env-toucher preloaded as well both variables change.
+# usage: run-inert.sh <library> <loader binary> <plugin.so> <toucher.so>
 
 set -u
 
 library=$1
 loader=$2
 plugin=$3
+toucher=$4
 
 runtime=$(mktemp -d)
 trap 'rm -rf -- "${runtime:?}"' EXIT
@@ -23,27 +30,68 @@ export GDK_BACKEND=x11 GTK_A11Y=none NO_AT_BRIDGE=1 \
 cp "$loader" "$runtime/compiz"
 cp "$loader" "$runtime/not-compiz"
 
-failed=""
-for name in compiz not-compiz; do
-	echo "=== inert-$name"
-	LD_PRELOAD="$library" timeout -k 5 60 "$runtime/$name" "$plugin" \
-		2> "$runtime/$name.err"
-	rc=$?
-	cat "$runtime/$name.err"
-	if [ "$name" = compiz ] && ! grep -q "GTK-NoCSD: inactive in compiz" "$runtime/$name.err"; then
-		echo "  FAIL: no \"inactive in compiz\" line on stderr"
-		rc=1
-	fi
-	if [ "$name" = not-compiz ] && grep -q "GTK-NoCSD: inactive in compiz" "$runtime/$name.err"; then
-		echo "  FAIL: the control printed \"inactive in compiz\""
-		rc=1
-	fi
-	if [ "$rc" -eq 0 ]; then
-		echo "=== inert-$name: PASS"
+# env_same OUT VARIABLE EXPECTED: does the ENV line in OUT show VARIABLE as
+# EXPECTED ("unset" for an unset variable)?
+env_same() {
+	if [ "$3" = unset ]; then
+		grep -qx "ENV $2 unset" "$1"
 	else
-		echo "=== inert-$name: FAIL (exit $rc)"
-		failed="$failed $name"
+		grep -qxF "ENV $2=$3" "$1"
 	fi
-done
+}
+
+failed=""
+# run CASE NAME PRELOAD: run the loader copy NAME; output in $runtime/CASE.*
+run() {
+	echo "=== inert-$1"
+	LD_PRELOAD="$3" timeout -k 5 60 "$runtime/$2" "$plugin" \
+		> "$runtime/$1.out" 2> "$runtime/$1.err"
+	rc=$?
+	cat "$runtime/$1.out" "$runtime/$1.err"
+}
+result() {
+	if [ "$rc" -eq 0 ]; then
+		echo "=== inert-$1: PASS"
+	else
+		echo "=== inert-$1: FAIL (exit $rc)"
+		failed="$failed $1"
+	fi
+}
+
+run compiz compiz "$library"
+out=$runtime/compiz.out
+if ! grep -q "GTK-NoCSD: inactive in compiz" "$runtime/compiz.err"; then
+	echo "  FAIL: no \"inactive in compiz\" line on stderr"; rc=1
+fi
+if ! env_same "$out" GTK_CSD unset; then
+	echo "  FAIL: GTK_CSD changed in compiz"; rc=1
+fi
+if ! env_same "$out" LD_PRELOAD "$library"; then
+	echo "  FAIL: LD_PRELOAD changed in compiz"; rc=1
+fi
+result compiz
+
+run not-compiz not-compiz "$library"
+out=$runtime/not-compiz.out
+if grep -q "GTK-NoCSD: inactive in compiz" "$runtime/not-compiz.err"; then
+	echo "  FAIL: the control printed \"inactive in compiz\""; rc=1
+fi
+if env_same "$out" GTK_CSD unset; then
+	echo "  FAIL: the comparison did not see GTK-NoCSD set GTK_CSD"; rc=1
+fi
+result not-compiz
+
+# The plugin's own exit status is not checked here: the toucher's values
+# are not what GTK-NoCSD would leave.
+run touched compiz "$library $toucher"
+out=$runtime/touched.out
+rc=0
+if env_same "$out" GTK_CSD unset; then
+	echo "  FAIL: the comparison did not see GTK_CSD change"; rc=1
+fi
+if env_same "$out" LD_PRELOAD "$library $toucher"; then
+	echo "  FAIL: the comparison did not see LD_PRELOAD change"; rc=1
+fi
+result touched
 
 [ -z "$failed" ] || { echo "inert cases failed:$failed"; exit 1; }

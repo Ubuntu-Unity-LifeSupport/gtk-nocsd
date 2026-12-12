@@ -44,7 +44,9 @@ failed=""
 # run CASE NAME PRELOAD: run the loader copy NAME; output in $runtime/CASE.*
 run() {
 	echo "=== inert-$1"
-	LD_PRELOAD="$3" timeout -k 5 60 "$runtime/$2" "$plugin" \
+	# Preload only into the loader: in timeout the library would be active
+	# and pass GTK_CSD=0 on.
+	timeout -k 5 60 env LD_PRELOAD="$3" "$runtime/$2" "$plugin" \
 		> "$runtime/$1.out" 2> "$runtime/$1.err"
 	rc=$?
 	cat "$runtime/$1.out" "$runtime/$1.err"

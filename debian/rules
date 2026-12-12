@@ -18,7 +18,9 @@ execute_after_dh_auto_install:
 
 # The Xsession.d script, under dash and bash, with and without set -eu.
 # A popped-out AdwDialog and its parent window, with the built library
-# preloaded under Xvfb.
+# preloaded under Xvfb. The library inert in a process named compiz, with GTK
+# loaded the way compiz loads it (a plugin without RTLD_GLOBAL), and active
+# under another name.
 execute_after_dh_auto_test:
 ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
 	for sh in dash bash; do \
@@ -37,6 +39,15 @@ ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
 	  sh debian/tests-src/run-dialog-parent.sh $(CURDIR)/libgtk-nocsd.so.0 \
 	  $(CURDIR)/debian/test-build/test-dialog-parent \
 	  $(CURDIR)/debian/test-build/test-gtk3-dialog-parent
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o debian/test-build/test-inert-loader \
+	  debian/tests-src/test-inert-loader.c -ldl
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -shared -fPIC \
+	  -o debian/test-build/test-inert-plugin.so debian/tests-src/test-inert-plugin.c \
+	  $$(pkg-config --cflags --libs gtk+-3.0 gmodule-2.0) -ldl
+	xvfb-run -a -s "-screen 0 1280x1024x24" \
+	  sh debian/tests-src/run-inert.sh $(CURDIR)/libgtk-nocsd.so.0 \
+	  $(CURDIR)/debian/test-build/test-inert-loader \
+	  $(CURDIR)/debian/test-build/test-inert-plugin.so
 endif
 
 get-orig-source:

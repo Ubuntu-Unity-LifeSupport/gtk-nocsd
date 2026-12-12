@@ -1,0 +1,671 @@
+Description: Do nothing in compiz
+ GTK-NoCSD is preloaded into every process of the session, compiz included.
+ compiz loads GTK 3 through the unity plugin, so the library acts there: it
+ changes compiz's GTK windows and installs its crash handler, which
+ re-executes a crashed compiz without the library in parallel with systemd's
+ restart of unity7.service.
+ .
+ Applications started from Unity's launcher and dash inherit compiz's
+ environment, so the library cannot simply be left out of compiz's
+ LD_PRELOAD: they would lose it too. In a process whose executable is named
+ compiz the library now stays loaded but inert. Every exported function
+ passes straight to the next definition. GTK is looked up through
+ RTLD_NEXT, and from the library that owns it when RTLD_NEXT finds nothing,
+ since compiz opens its plugins without RTLD_GLOBAL. No crash handler is
+ installed, no window is changed, and the environment is not touched, so
+ LD_PRELOAD and GTK_CSD pass on as they were. A line on stderr says so:
+ "GTK-NoCSD: inactive in compiz".
+Author: NeiroNext <mihail.rozshko@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-12
+---
+--- a/Source/GTK-NoCSD.c
++++ b/Source/GTK-NoCSD.c
+@@ -407,6 +407,118 @@ void GTKNoCSDInitDLSym(bool Unload) {
+ 	}
+ }
+ 
++// In compiz, the Unity window manager, the library does nothing: it is
++// preloaded into the whole session, and the applications compiz starts
++// inherit its LD_PRELOAD, so it must stay loaded but inert there. Every
++// exported function passes straight to the next definition, no crash
++// handler is installed and the environment is not touched.
++static int GTKNoCSDInertState = 0; // 0: unknown, 1: inert, 2: active
++
++static bool GTKNoCSDIsInert(void) {
++	int State = __atomic_load_n(&GTKNoCSDInertState, __ATOMIC_ACQUIRE);
++	if (State == 0) {
++		char Path[4096];
++		ssize_t Length = readlink("/proc/self/exe", Path, sizeof(Path) - 1);
++		State = 2;
++		if (0 < Length) {
++			Path[Length] = '\0';
++			const char *Base = strrchr(Path, '/');
++			Base = Base != NULL ? Base + 1 : Path;
++			if (strcmp(Base, "compiz") == 0) {
++				State = 1;
++			}
++		}
++		__atomic_store_n(&GTKNoCSDInertState, State, __ATOMIC_RELEASE);
++	}
++	return State == 1;
++}
++
++// The next definition of a function, for the inert passes. compiz opens its
++// plugins without RTLD_GLOBAL, so GTK may be outside the global scope that
++// RTLD_NEXT searches: then take it from the library that owns it, if loaded
++static void *GTKNoCSDNext(const char *Name, void *Self) {
++	if (o_dlsym == NULL) {
++		GTKNoCSDInitDLSym(false);
++	}
++
++	void *Real = o_dlsym(RTLD_NEXT, Name);
++	if (Real != NULL && Real != Self) {
++		return Real;
++	}
++
++	static const char *const GTKOwners[] = {"libgtk-3.so.0", "libgtk-4.so.1",
++		NULL};
++	static const char *const GDKOwners[] = {"libgdk-3.so.0", NULL};
++	static const char *const HdyOwners[] = {"libhandy-1.so.0", NULL};
++	static const char *const AdwOwners[] = {"libadwaita-1.so.0", NULL};
++	static const char *const GModuleOwners[] = {"libgmodule-2.0.so.0", NULL};
++	static const char *const GObjectOwners[] = {"libgobject-2.0.so.0", NULL};
++	const char *const *Owners = NULL;
++	if (strncmp(Name, "gtk_", 4) == 0) {
++		Owners = GTKOwners;
++	} else if (strncmp(Name, "gdk_", 4) == 0) {
++		Owners = GDKOwners;
++	} else if (strncmp(Name, "hdy_", 4) == 0) {
++		Owners = HdyOwners;
++	} else if (strncmp(Name, "adw_", 4) == 0) {
++		Owners = AdwOwners;
++	} else if (strcmp(Name, "g_module_symbol") == 0) {
++		Owners = GModuleOwners;
++	} else if (strncmp(Name, "g_", 2) == 0) {
++		Owners = GObjectOwners;
++	}
++
++	for (; Owners != NULL && *Owners != NULL; ++Owners) {
++		// Kept open: the function is called for the rest of the process
++		void *Handle = dlopen(*Owners, RTLD_LAZY | RTLD_NOLOAD);
++		if (Handle != NULL) {
++			Real = o_dlsym(Handle, Name);
++			if (Real != NULL && Real != Self) {
++				return Real;
++			}
++		}
++	}
++
++	return NULL;
++}
++
++// A missing definition is reported once and remembered as missing
++#define GTKNOCSD_MISSING ((void *) -1)
++
++static void *GTKNoCSDNextCached(const char *Name, void *Self, void **Cache) {
++	void *Real = __atomic_load_n(Cache, __ATOMIC_ACQUIRE);
++	if (Real == NULL) {
++		Real = GTKNoCSDNext(Name, Self);
++		if (Real == NULL) {
++			fprintf(stderr, "GTK-NoCSD: no next definition of %s\n", Name);
++			Real = GTKNOCSD_MISSING;
++		}
++		__atomic_store_n(Cache, Real, __ATOMIC_RELEASE);
++	}
++	return Real == GTKNOCSD_MISSING ? NULL : Real;
++}
++
++// Pass a call straight on when inert; never call a missing function
++#define GTKNOCSD_PASS(Function, Default, ...)							\
++		if (GTKNoCSDIsInert()) {										\
++			static void *Cache = NULL;									\
++			typeof(&Function) Real = (typeof(&Function))				\
++				GTKNoCSDNextCached(#Function, (void *) &Function, &Cache); \
++			return Real != NULL ? Real(__VA_ARGS__) : (Default);		\
++		}																\
++
++#define GTKNOCSD_PASS_VOID(Function, ...)								\
++		if (GTKNoCSDIsInert()) {										\
++			static void *Cache = NULL;									\
++			typeof(&Function) Real = (typeof(&Function))				\
++				GTKNoCSDNextCached(#Function, (void *) &Function, &Cache); \
++			if (Real != NULL) {											\
++				Real(__VA_ARGS__);										\
++			}															\
++			return;														\
++		}																\
++
++
+ // Macro for simplifying environment variable getting
+ #define GET_VARIABLE(Variable, Name)			   \
+ 		const char *Name = getenv(#Name);		   \
+@@ -416,6 +528,13 @@ __attribute__((constructor))
+ static void GTKNoCSDInit(void) {
+ 	// This runs both when preloaded and when started as executable
+ 
++	// In compiz: only what the passes need, nothing else (see GTKNoCSDIsInert)
++	if (GTKNoCSDIsInert()) {
++		GTKNoCSDInitDLSym(false);
++		fprintf(stderr, "GTK-NoCSD: inactive in compiz\n");
++		return;
++	}
++
+ 	GTKNoCSDInitDLSym(false);
+ 
+ 	// Save arguments. When preloaded, this is the started programs arguments,
+@@ -2195,6 +2314,12 @@ void GTKNoCSDLoadCSS(const char *CSS) {
+ }
+ 
+ int GTKNoCSDMagic(GtkWindow *Window, size_t Options) {
++	// Never reached in compiz, where every hook passes straight on; a guard so
++	// that no crash handler can be installed there
++	if (GTKNoCSDIsInert()) {
++		return 0;
++	}
++
+ 	// Do all needed changes to disable CSD
+ 	// Options: 0: Nothing, 1: No layout loading, 2: Retry later on no child
+ 	// with GTK4, 3: Same as 2 with GTK3
+@@ -2872,6 +2997,8 @@ gboolean GTKNoCSDRedisplayContent(gpoint
+ }
+ 
+ void gtk_window_present(GtkWindow *Window) {
++	GTKNOCSD_PASS_VOID(gtk_window_present, Window);
++
+ 	// Entry point used by certain apps to display the window.
+ 	// Hook it, execute our own function then the original
+ 
+@@ -2897,6 +3024,8 @@ void gtk_window_present(GtkWindow *Windo
+ }
+ 
+ void gtk_widget_set_visible(GtkWidget *Widget, gboolean Visible) {
++	GTKNOCSD_PASS_VOID(gtk_widget_set_visible, Widget, Visible);
++
+ 	// Entry point used by certain apps to display widgets.
+ 	// Hook it, execute our own function then the original
+ 
+@@ -2915,6 +3044,8 @@ void gtk_widget_set_visible(GtkWidget *W
+ }
+ 
+ GtkWidget *gtk_file_chooser_get_extra_widget(GtkFileChooser *Chooser) {
++	GTKNOCSD_PASS(gtk_file_chooser_get_extra_widget, NULL, Chooser);
++
+ 	// Set up file choosers with search button and get extra widget
+ 
+ 	GTKNoCSDGetReferences(true);
+@@ -2930,6 +3061,8 @@ GtkWidget *gtk_file_chooser_get_extra_wi
+ 
+ void gtk_file_chooser_set_extra_widget(GtkFileChooser *Chooser,
+ 	GtkWidget *Extra) {
++	GTKNOCSD_PASS_VOID(gtk_file_chooser_set_extra_widget, Chooser, Extra);
++
+ 	// Set up file choosers with search button and set extra widget
+ 
+ 	GTKNoCSDGetReferences(true);
+@@ -2947,6 +3080,8 @@ void gtk_file_chooser_set_extra_widget(G
+ // The goal of these is to "hide" Vertical through APIs
+ 
+ void gtk_container_add(GtkWidget *Container, GtkWidget *Widget) {
++	GTKNOCSD_PASS_VOID(gtk_container_add, Container, Widget);
++
+ 	// GTK3 uses this to add children to widgets, potentially to the window too
+ 	// Hook it and add the widget to our box if already transformed, if not then
+ 	// add and then transform it
+@@ -2979,6 +3114,8 @@ void gtk_container_add(GtkWidget *Contai
+ }
+ 
+ GtkWidget *gtk_window_get_child(GtkWindow *Window) {
++	GTKNOCSD_PASS(gtk_window_get_child, NULL, Window);
++
+ 	// Get the child under Vertical, if the child is requested
+ 
+ 	GTKNoCSDGetReferences(true);
+@@ -2987,6 +3124,8 @@ GtkWidget *gtk_window_get_child(GtkWindo
+ }
+ 
+ void gtk_window_set_child(GtkWindow *Window, GtkWidget *Child) {
++	GTKNOCSD_PASS_VOID(gtk_window_set_child, Window, Child);
++
+ 	// Get the child under Vertical, if the child is set
+ 
+ 	GTKNoCSDGetReferences(true);
+@@ -3012,6 +3151,8 @@ void gtk_window_set_child(GtkWindow *Win
+ }
+ 
+ GtkWidget *gtk_widget_get_parent(GtkWidget *Widget) {
++	GTKNOCSD_PASS(gtk_widget_get_parent, NULL, Widget);
++
+ 	// Get the window if the parent is requested
+ 
+ 	GTKNoCSDGetReferences(true);
+@@ -3032,6 +3173,8 @@ GtkWidget *gtk_widget_get_parent(GtkWidg
+ }
+ 
+ GtkWidget *gtk_widget_get_first_child(GtkWidget *Widget) {
++	GTKNOCSD_PASS(gtk_widget_get_first_child, NULL, Widget);
++
+ 	// If the windows first child is requested, get last of Vertical
+ 
+ 	GTKNoCSDGetReferences(true);
+@@ -3040,6 +3183,8 @@ GtkWidget *gtk_widget_get_first_child(Gt
+ }
+ 
+ GtkWidget *gtk_widget_get_last_child(GtkWidget *Widget) {
++	GTKNOCSD_PASS(gtk_widget_get_last_child, NULL, Widget);
++
+ 	// If the windows last child is requested, get last of Vertical
+ 
+ 	GTKNoCSDGetReferences(true);
+@@ -3048,6 +3193,8 @@ GtkWidget *gtk_widget_get_last_child(Gtk
+ }
+ 
+ GtkWidget *gtk_window_get_titlebar(GtkWindow *Window) {
++	GTKNOCSD_PASS(gtk_window_get_titlebar, NULL, Window);
++
+ 	// If the titlebar is requested, return the one from Vertical
+ 
+ 	GTKNoCSDGetReferences(true);
+@@ -3076,6 +3223,8 @@ GtkWidget *gtk_window_get_titlebar(GtkWi
+ }
+ 
+ void gtk_window_set_titlebar(GtkWindow *Window, GtkWidget *Header) {
++	GTKNOCSD_PASS_VOID(gtk_window_set_titlebar, Window, Header);
++
+ 	// If the titlebar is set, try to set our own first, if not possible, set
+ 	// the window, but try to switch it back after. Not sure if the first half
+ 	// is the proper solution, atomix breaks GTK otherwise
+@@ -3135,18 +3284,26 @@ void gtk_window_set_titlebar(GtkWindow *
+ // empty or in the case of default decoration what is specified in the settings
+ void gtk_header_bar_set_decoration_layout(G_GNUC_UNUSED GtkHeaderBar *Widget,
+ 	G_GNUC_UNUSED const char *Layout) {
++	GTKNOCSD_PASS_VOID(gtk_header_bar_set_decoration_layout, Widget, Layout);
++
+ }
+ void hdy_header_bar_set_decoration_layout(G_GNUC_UNUSED GtkWidget *Widget,
+ 	G_GNUC_UNUSED const gchar *Layout) {
++	GTKNOCSD_PASS_VOID(hdy_header_bar_set_decoration_layout, Widget, Layout);
++
+ }
+ void adw_header_bar_set_decoration_layout(G_GNUC_UNUSED AdwHeaderBar *Widget,
+ 	G_GNUC_UNUSED const char *Layout) {
++	GTKNOCSD_PASS_VOID(adw_header_bar_set_decoration_layout, Widget, Layout);
++
+ }
+ 
+ // All supported versions of GTK set title widget differently. When they do,
+ // they are rechecked for title labels
+ 
+ void gtk_header_bar_set_custom_title(GtkHeaderBar *Widget, GtkWidget *Title) {
++	GTKNOCSD_PASS_VOID(gtk_header_bar_set_custom_title, Widget, Title);
++
+ 	GTKNoCSDGetReferences(true);
+ 
+ 	o_gtk_header_bar_set_custom_title(Widget, Title);
+@@ -3160,6 +3317,8 @@ void gtk_header_bar_set_custom_title(Gtk
+ }
+ 
+ void hdy_header_bar_set_custom_title(void *Widget, GtkWidget *Title) {
++	GTKNOCSD_PASS_VOID(hdy_header_bar_set_custom_title, Widget, Title);
++
+ 	GTKNoCSDGetReferences(true);
+ 
+ 	o_hdy_header_bar_set_custom_title(Widget, Title);
+@@ -3173,6 +3332,8 @@ void hdy_header_bar_set_custom_title(voi
+ }
+ 
+ void gtk_header_bar_set_title_widget(GtkHeaderBar *Widget, GtkWidget *Title) {
++	GTKNOCSD_PASS_VOID(gtk_header_bar_set_title_widget, Widget, Title);
++
+ 	GTKNoCSDGetReferences(true);
+ 
+ 	o_gtk_header_bar_set_title_widget(Widget, Title);
+@@ -3182,6 +3343,8 @@ void gtk_header_bar_set_title_widget(Gtk
+ }
+ 
+ void adw_header_bar_set_title_widget(AdwHeaderBar *Widget, GtkWidget *Title) {
++	GTKNOCSD_PASS_VOID(adw_header_bar_set_title_widget, Widget, Title);
++
+ 	GTKNoCSDGetReferences(true);
+ 
+ 	o_adw_header_bar_set_title_widget(Widget, Title);
+@@ -3191,6 +3354,8 @@ void adw_header_bar_set_title_widget(Adw
+ }
+ 
+ void gtk_window_set_decorated(GtkWindow *Window, gboolean Setting) {
++	GTKNOCSD_PASS_VOID(gtk_window_set_decorated, Window, Setting);
++
+ 	// An application might unset the decoration, while also having CSD
+ 	// (picture in picture windows). It is disallowed and if detected, the
+ 	// decoration is kept
+@@ -3213,6 +3378,8 @@ void gtk_window_set_decorated(GtkWindow
+ }
+ 
+ void gtk_widget_reparent(GtkWidget *Widget, GtkWidget *Container) {
++	GTKNOCSD_PASS_VOID(gtk_widget_reparent, Widget, Container);
++
+ 	// Certain applications use this to set window content
+ 	// Hook it, execute our own reparenting, if the child is the top child of a
+ 	// transformed window, move our own widget instead
+@@ -3295,6 +3462,8 @@ GtkWidget *GTKNoCSDFindWindowTitle(GtkWi
+ }
+ 
+ GtkApplication *gtk_window_get_application(GtkWindow *Window) {
++	GTKNOCSD_PASS(gtk_window_get_application, NULL, Window);
++
+ 	// LibAdwaita dialogs that were split out might expect to have the same
+ 	// application. That on the other hand would break many other parts. So a
+ 	// custom property is set in adw_dialog_present, which is fetched here
+@@ -3310,6 +3479,8 @@ GtkApplication *gtk_window_get_applicati
+ static void GTKNoCSDParentUnrealize(GtkWidget *Parent, AdwDialog *Dialog);
+ 
+ void adw_dialog_present(AdwDialog *Child, GtkWidget *Parent) {
++	GTKNOCSD_PASS_VOID(adw_dialog_present, Child, Parent);
++
+ 	// LibAdwaita uses embedded dialogs which break most themes. This pops them
+ 	// out into their own window
+ 
+@@ -3425,6 +3596,8 @@ AdwDialog *GTKNoCSDAdwDialogForWindow(Gt
+ 
+ AdwDialog *adw_application_window_get_visible_dialog(
+ 	AdwApplicationWindow *Window) {
++	GTKNOCSD_PASS(adw_application_window_get_visible_dialog, NULL, Window);
++
+ 	// Applications might expect dialogs to be returned here, but popped out
+ 	// ones are not added. First it is checked and returned if something did add
+ 	// a dialog, otherwise the last dialog belonging to this window is returned
+@@ -3439,6 +3612,8 @@ AdwDialog *adw_application_window_get_vi
+ }
+ 
+ AdwDialog *adw_window_get_visible_dialog(AdwWindow *Window) {
++	GTKNOCSD_PASS(adw_window_get_visible_dialog, NULL, Window);
++
+ 	// Applications might expect dialogs to be returned here, but popped out
+ 	// ones are not added. First it is checked and returned if something did add
+ 	// a dialog, otherwise the last dialog belonging to this window is returned
+@@ -3509,6 +3684,8 @@ static void GTKNoCSDParentUnrealize(GtkW
+ }
+ 
+ gboolean adw_dialog_close(AdwDialog *Dialog) {
++	GTKNOCSD_PASS(adw_dialog_close, 0, Dialog);
++
+ 	// It is possible that thanks to a race condition a closed dialogs window
+ 	// will survive long enough that next time the application wants to close a
+ 	// dialog, it will try to close the previous. This prevents that
+@@ -3531,6 +3708,8 @@ gboolean adw_dialog_close(AdwDialog *Dia
+ }
+ 
+ void adw_dialog_force_close(AdwDialog *Dialog) {
++	GTKNOCSD_PASS_VOID(adw_dialog_force_close, Dialog);
++
+ 	// It is possible that thanks to a race condition a closed dialogs window
+ 	// will survive long enough that next time the application wants to close a
+ 	// dialog, it will try to close the previous. This prevents that
+@@ -3560,6 +3739,8 @@ void adw_dialog_force_close(AdwDialog *D
+ }
+ 
+ GtkWidget *gtk_about_dialog_new(void) {
++	GTKNOCSD_PASS(gtk_about_dialog_new, NULL);
++
+ 	// Entry point used by certain apps to create an about dialog.
+ 	// Hook it, execute the original then our own function
+ 
+@@ -3575,10 +3756,99 @@ GtkWidget *gtk_about_dialog_new(void) {
+ 	return Window;
+ }
+ 
++// The inert about dialog's GTK3 close button, through GTK's own function
++static void GTKNoCSDInertAboutClose(GtkWidget *Dialog) {
++	static void *Cache = NULL;
++	void (*Destroy)(GtkWidget *) = (void (*)(GtkWidget *))
++		GTKNoCSDNextCached("gtk_widget_destroy", NULL, &Cache);
++	if (Destroy != NULL) {
++		Destroy(Dialog);
++	}
++}
++
++// gtk_show_about_dialog as GTK does it, only through GTK's own functions, for
++// the inert library: the arguments cannot be passed on as they are
++static void GTKNoCSDInertShowAboutDialog(GtkWindow *Window,
++	const char *FirstProperty, va_list VarArgs) {
++	static void *NewCache = NULL, *SetCache = NULL, *ModalCache = NULL,
++		*TransientCache = NULL, *DestroyWithCache = NULL, *HideCache = NULL,
++		*ConnectCache = NULL, *PresentCache = NULL;
++	GtkWidget *(*New)(void) = (GtkWidget *(*)(void))
++		GTKNoCSDNextCached("gtk_about_dialog_new",
++			(void *) &gtk_about_dialog_new, &NewCache);
++	void (*Set)(GObject *, const gchar *, va_list) =
++		(void (*)(GObject *, const gchar *, va_list))
++		GTKNoCSDNextCached("g_object_set_valist", NULL, &SetCache);
++	void (*Present)(GtkWindow *) = (void (*)(GtkWindow *))
++		GTKNoCSDNextCached("gtk_window_present", (void *) &gtk_window_present,
++			&PresentCache);
++	if (New == NULL || Set == NULL || Present == NULL) {
++		return;
++	}
++
++	GtkWidget *Dialog = New();
++	if (Dialog == NULL) {
++		return;
++	}
++
++	// GTK3 closes the dialog on its response itself, GTK4 hides it on close
++	void *GTK3 = dlopen("libgtk-3.so.0", RTLD_LAZY | RTLD_NOLOAD);
++	if (GTK3 != NULL) {
++		dlclose(GTK3);
++		gulong (*Connect)(gpointer, const gchar *, GCallback, gpointer,
++			GClosureNotify, GConnectFlags) = (gulong (*)(gpointer,
++			const gchar *, GCallback, gpointer, GClosureNotify, GConnectFlags))
++			GTKNoCSDNextCached("g_signal_connect_data", NULL, &ConnectCache);
++		if (Connect != NULL) {
++			Connect(Dialog, "response", G_CALLBACK(GTKNoCSDInertAboutClose),
++				NULL, NULL, 0);
++		}
++	} else {
++		void (*Hide)(GtkWindow *, gboolean) = (void (*)(GtkWindow *, gboolean))
++			GTKNoCSDNextCached("gtk_window_set_hide_on_close", NULL, &HideCache);
++		if (Hide != NULL) {
++			Hide((GtkWindow *) Dialog, TRUE);
++		}
++	}
++
++	Set((GObject *) Dialog, FirstProperty, VarArgs);
++	if (Window) {
++		void (*Modal)(GtkWindow *, gboolean) = (void (*)(GtkWindow *, gboolean))
++			GTKNoCSDNextCached("gtk_window_set_modal", NULL, &ModalCache);
++		void (*Transient)(GtkWindow *, GtkWindow *) =
++			(void (*)(GtkWindow *, GtkWindow *))
++			GTKNoCSDNextCached("gtk_window_set_transient_for", NULL,
++				&TransientCache);
++		void (*DestroyWith)(GtkWindow *, gboolean) =
++			(void (*)(GtkWindow *, gboolean))
++			GTKNoCSDNextCached("gtk_window_set_destroy_with_parent", NULL,
++				&DestroyWithCache);
++		if (Modal != NULL) {
++			Modal((GtkWindow *) Dialog, TRUE);
++		}
++		if (Transient != NULL) {
++			Transient((GtkWindow *) Dialog, Window);
++		}
++		if (DestroyWith != NULL) {
++			DestroyWith((GtkWindow *) Dialog, TRUE);
++		}
++	}
++
++	Present((GtkWindow *) Dialog);
++}
++
+ void gtk_show_about_dialog(GtkWindow *Window, const char *FirstProperty, ...) {
+ 	// Entry point used by certain apps to create an about dialog.
+ 	// Hook it, reimplement then use our own function
+ 
++	if (GTKNoCSDIsInert()) {
++		va_list InertArgs;
++		va_start(InertArgs, FirstProperty);
++		GTKNoCSDInertShowAboutDialog(Window, FirstProperty, InertArgs);
++		va_end(InertArgs);
++		return;
++	}
++
+ 	// Create dialog, this is where the CSD is removed
+ 	// WARNING: Own call
+ 	GtkWidget *Dialog = gtk_about_dialog_new();
+@@ -3631,6 +3901,29 @@ gpointer g_object_new(GType Type, const
+ 	// Entry point used by python to create objects.
+ 	// Hook it, reimplement then use our own function
+ 
++	// Inert: what GObject does, through its own functions
++	if (GTKNoCSDIsInert()) {
++		static void *PropertiesCache = NULL, *ValistCache = NULL;
++		if (!FirstProperty) {
++			GObject *(*New)(GType, guint, const char **, const GValue *) =
++				(GObject *(*)(GType, guint, const char **, const GValue *))
++				GTKNoCSDNextCached("g_object_new_with_properties", NULL,
++					&PropertiesCache);
++			return New != NULL ? New(Type, 0, NULL, NULL) : NULL;
++		}
++		GObject *(*NewValist)(GType, const gchar *, va_list) =
++			(GObject *(*)(GType, const gchar *, va_list))
++			GTKNoCSDNextCached("g_object_new_valist", NULL, &ValistCache);
++		if (NewValist == NULL) {
++			return NULL;
++		}
++		va_list InertArgs;
++		va_start(InertArgs, FirstProperty);
++		GObject *Object = NewValist(Type, FirstProperty, InertArgs);
++		va_end(InertArgs);
++		return Object;
++	}
++
+ 	GTKNoCSDGetReferences(true);
+ 
+ 	// Do what GTK does
+@@ -3687,6 +3980,8 @@ gpointer g_object_new(GType Type, const
+ 
+ void gtk_container_propagate_draw(GtkWidget *Container, GtkWidget *Child,
+ 	cairo_t *Cairo) {
++	GTKNOCSD_PASS_VOID(gtk_container_propagate_draw, Container, Child, Cairo);
++
+ 	// For LibHandy propagating to the fake header is disallowed
+ 
+ 	GTKNoCSDGetReferences(true);
+@@ -3700,6 +3995,8 @@ void gtk_container_propagate_draw(GtkWid
+ }
+ 
+ void gtk_widget_show_all(GtkWidget *Widget) {
++	GTKNOCSD_PASS_VOID(gtk_widget_show_all, Widget);
++
+ 	// GTK3 function to display a widget. Certain apps use it to display the
+ 	// window. Hook it, execute our own function then the original
+ 
+@@ -3806,6 +4103,8 @@ GRegex *GTKNoCSDRegex = NULL;
+ // TODO: Test whether the slightly different signatures cause an issue for GTK3
+ gboolean gtk_builder_add_from_string(GtkBuilder *Builder, const char *String,
+ 	gssize Length, GError **Error) {
++	GTKNOCSD_PASS(gtk_builder_add_from_string, 0, Builder, String, Length, Error);
++
+ 	// Load into builder from a string. This is where all functions end up
+ 
+ 	GTKNoCSDGetReferences(true);
+@@ -3855,6 +4154,8 @@ gboolean gtk_builder_add_from_string(Gtk
+ }
+ 
+ GtkBuilder *gtk_builder_new_from_string(const gchar *String, gssize Length) {
++	GTKNOCSD_PASS(gtk_builder_new_from_string, NULL, String, Length);
++
+ 	// Create a builder from a string
+ 
+ 	GTKNoCSDGetReferences(true);
+@@ -3869,6 +4170,8 @@ GtkBuilder *gtk_builder_new_from_string(
+ 
+ gboolean gtk_builder_add_from_resource(GtkBuilder *Builder, const char *Path,
+ 	GError **Error) {
++	GTKNOCSD_PASS(gtk_builder_add_from_resource, 0, Builder, Path, Error);
++
+ 	// Load into builder from resource
+ 
+ 	GTKNoCSDGetReferences(true);
+@@ -3910,6 +4213,8 @@ gboolean gtk_builder_add_from_resource(G
+ }
+ 
+ GtkBuilder *gtk_builder_new_from_resource(const char *Path) {
++	GTKNOCSD_PASS(gtk_builder_new_from_resource, NULL, Path);
++
+ 	// Create builder from resource
+ 
+ 	GTKNoCSDGetReferences(true);
+@@ -3929,6 +4234,8 @@ GtkBuilder *gtk_builder_new_from_resourc
+ 
+ gboolean gtk_builder_add_from_file(GtkBuilder *Builder, const char *File,
+ 	GError **Error) {
++	GTKNOCSD_PASS(gtk_builder_add_from_file, 0, Builder, File, Error);
++
+ 	// Load into builder from file
+ 
+ 	GTKNoCSDGetReferences(true);
+@@ -3982,6 +4289,8 @@ gboolean gtk_builder_add_from_file(GtkBu
+ }
+ 
+ GtkBuilder *gtk_builder_new_from_file(const gchar *FilePath) {
++	GTKNOCSD_PASS(gtk_builder_new_from_file, NULL, FilePath);
++
+ 	// Create builder from file
+ 
+ 	GTKNoCSDGetReferences(true);
+@@ -4000,6 +4309,8 @@ GtkBuilder *gtk_builder_new_from_file(co
+ }
+ 
+ void gdk_window_get_frame_extents(void *Window, GdkRectangle *Rectangle) {
++	GTKNOCSD_PASS_VOID(gdk_window_get_frame_extents, Window, Rectangle);
++
+ 	// Some windows that had CSD might ask for the entire region, expecting the
+ 	// region with CSD. If this is detected, only the window content is provided
+ 	// This only applies to windows that were also undecorated
+@@ -4033,6 +4344,8 @@ void gdk_window_get_frame_extents(void *
+ 
+ void gtk_im_context_set_cursor_location(GtkIMContext *Context,
+ 	const GdkRectangle *Area) {
++	GTKNOCSD_PASS_VOID(gtk_im_context_set_cursor_location, Context, Area);
++
+ 	// Firefox does not reset the input method window after it was forcefully
+ 	// transformed. Here it is set to the correct one so the input method popup
+ 	// appears where it should
+@@ -4068,6 +4381,8 @@ void gtk_im_context_set_cursor_location(
+ 
+ GType g_type_register_static(GType Parent, const gchar *Name,
+ 	const GTypeInfo *Information, GTypeFlags Flags) {
++	GTKNOCSD_PASS(g_type_register_static, 0, Parent, Name, Information, Flags);
++
+ 	// Type registration might break when new GTK-NoCSD version is loaded into
+ 	// old GTK versions. This works around that
+ 
+@@ -4086,6 +4401,8 @@ GType g_type_register_static(GType Paren
+ GType g_type_register_static_simple(GType Parent, const gchar *Name,
+ 	guint ClassSize, GClassInitFunc ClassInit, guint InstanceSize,
+ 	GInstanceInitFunc InstanceInit, GTypeFlags Flags) {
++	GTKNOCSD_PASS(g_type_register_static_simple, 0, Parent, Name, ClassSize, ClassInit, InstanceSize, InstanceInit, Flags);
++
+ 	// Type registration might break when new GTK-NoCSD version is loaded into
+ 	// old GTK versions. This works around that
+ 
+@@ -4167,6 +4484,8 @@ GType g_type_register_static_simple(GTyp
+ 		GET_SYMBOL(hdy_header_bar_set_decoration_layout)
+ 
+ gboolean g_module_symbol(GModule *Module, const gchar *Name, gpointer *Symbol) {
++	GTKNOCSD_PASS(g_module_symbol, 0, Module, Name, Symbol);
++
+ 	// Python and other dynamic loading languages use this to load functions.
+ 	// Hook it and overwrite requested functions with ours.
+ 
+@@ -4201,6 +4520,11 @@ void *dlsym(void *Handle, const char *Na
+ 
+ 	GTKNoCSDInitDLSym(false);
+ 
++	// Inert: the real lookup, without handing out our functions
++	if (GTKNoCSDIsInert()) {
++		return o_dlsym(Handle, Name);
++	}
++
+ 	GET_SYMBOLS(GET_SYMBOL2);
+ 
+ 	return o_dlsym(Handle, Name);
